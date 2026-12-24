@@ -1,0 +1,379 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ReconDiff — Attack-Surface Monitor</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="layout">
+      <!-- Clean Sidebar -->
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">RD</div>
+          <div>
+            <div class="brand-name">ReconDiff</div>
+            <div class="brand-sub">Local Monitor</div>
+          </div>
+        </div>
+
+        <nav class="nav" aria-label="Primary navigation">
+          <button class="nav-item active" type="button" data-view="diff">
+            <span>Diff Viewer</span>
+          </button>
+          <button class="nav-item" type="button" data-view="monitors">
+            <span>Monitors &amp; Alerts</span>
+            <span class="nav-pill" id="alert-badge" hidden>0</span>
+          </button>
+          <button class="nav-item" type="button" data-view="scan">
+            <span>New Scan</span>
+          </button>
+          <button class="nav-item" type="button" data-view="history">
+            <span>Snapshots</span>
+          </button>
+          <button class="nav-item" type="button" data-view="how">
+            <span>How It Works</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-footer">
+          <div class="local-status">
+            <span class="status-dot"></span>
+            <span>Running locally</span>
+          </div>
+          <p class="sidebar-note">No external hosting required. Data stays in <code>data/recondiff.db</code>.</p>
+        </div>
+      </aside>
+
+      <!-- Main Workspace -->
+      <div class="workspace">
+        <header class="header">
+          <div>
+            <h1 class="page-title" id="page-title">Diff Viewer</h1>
+            <p class="page-sub" id="page-sub">Compare snapshots to spot new subdomains, routes, and header changes.</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn btn-secondary" type="button" id="seed-demo-btn">Load Demo Data</button>
+            <button class="btn btn-primary" type="button" id="header-scan-btn">+ New Scan</button>
+          </div>
+        </header>
+
+        <main class="content">
+          <!-- VIEW 1: DIFF VIEWER -->
+          <section class="view active" id="view-diff">
+            <div class="card toolbar-card">
+              <div class="toolbar">
+                <label class="field">
+                  <span>Target</span>
+                  <select id="diff-target-select"></select>
+                </label>
+                <label class="field">
+                  <span>Baseline</span>
+                  <select id="diff-old-select"></select>
+                </label>
+                <label class="field">
+                  <span>Current</span>
+                  <select id="diff-new-select"></select>
+                </label>
+                <div class="toolbar-actions">
+                  <button class="btn btn-primary" type="button" id="run-diff-btn">Compare</button>
+                  <button class="btn btn-secondary" type="button" id="export-md-btn">Export MD</button>
+                  <button class="btn btn-secondary" type="button" id="export-json-btn">JSON</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="diff-empty" class="empty-card">
+              <h2>No snapshots yet</h2>
+              <p>Load the offline demo to inspect a sample post-deploy diff, or run a scan on a target you are authorized to assess.</p>
+              <div class="empty-actions">
+                <button class="btn btn-primary" type="button" id="empty-demo-btn">Load Demo Data</button>
+                <button class="btn btn-secondary" type="button" id="empty-scan-btn">Run First Scan</button>
+              </div>
+            </div>
+
+            <div id="diff-results" hidden>
+              <div class="kpi-grid" id="kpi-grid"></div>
+
+              <div class="card notes-card" id="priority-panel" hidden>
+                <div class="card-head">
+                  <span class="pill pill-amber">Review First</span>
+                  <span>Notable Changes</span>
+                </div>
+                <ul class="notes-list" id="priority-list"></ul>
+              </div>
+
+              <div class="diff-grid" id="diff-grid"></div>
+            </div>
+          </section>
+
+          <!-- VIEW 2: MONITORS & ALERTS -->
+          <section class="view" id="view-monitors">
+            <div class="two-col">
+              <form class="card" id="watch-form">
+                <div class="card-head">
+                  <span>Create Watch Monitor</span>
+                  <span class="pill pill-blue">Auto-Check</span>
+                </div>
+                <div class="form-body">
+                  <label class="field">
+                    <span>Target Domain or URL</span>
+                    <input type="text" id="watch-target" placeholder="example.com" required />
+                  </label>
+
+                  <div class="form-row-2">
+                    <label class="field">
+                      <span>Check Interval</span>
+                      <select id="watch-interval">
+                        <option value="15">Every 15 minutes</option>
+                        <option value="60" selected>Every 1 hour</option>
+                        <option value="360">Every 6 hours</option>
+                        <option value="1440">Every 24 hours</option>
+                      </select>
+                    </label>
+                    <label class="field">
+                      <span>Webhook URL (Optional)</span>
+                      <input type="url" id="watch-webhook" placeholder="https://discord.com/api/webhooks/..." />
+                    </label>
+                  </div>
+
+                  <div class="checkbox-stack">
+                    <label class="check-item">
+                      <input type="checkbox" id="watch-crtsh" checked />
+                      <span>
+                        <strong>Passive CT subdomains</strong>
+                        <small>Query crt.sh Certificate Transparency logs</small>
+                      </span>
+                    </label>
+                    <label class="check-item">
+                      <input type="checkbox" id="watch-probe" checked />
+                      <span>
+                        <strong>Live subdomain probing</strong>
+                        <small>Check HTTP status &amp; title on up to 10 subdomains</small>
+                      </span>
+                    </label>
+                    <label class="check-item">
+                      <input type="checkbox" id="watch-js" checked />
+                      <span>
+                        <strong>JS route &amp; pattern scan</strong>
+                        <small>Inspect up to 6 scripts with redacted secret alerts</small>
+                      </span>
+                    </label>
+                    <label class="check-item check-auth">
+                      <input type="checkbox" id="watch-auth" required />
+                      <span>
+                        <strong>Authorization confirmed</strong>
+                        <small>I own or have explicit permission to monitor this target</small>
+                      </span>
+                    </label>
+                  </div>
+
+                  <button class="btn btn-primary full" type="submit" id="watch-submit-btn">
+                    Start Monitoring
+                  </button>
+                  <p class="form-hint">Monitors run automatically while <code>python3 app.py</code> is open.</p>
+                </div>
+              </form>
+
+              <div class="card">
+                <div class="card-head">
+                  <span>Recent Change Alerts</span>
+                  <button class="btn btn-secondary btn-sm" type="button" id="mark-read-btn">Mark all read</button>
+                </div>
+                <div id="alerts-list" class="alerts-list"></div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <span>Active Monitors</span>
+                <button class="btn btn-secondary btn-sm" type="button" id="refresh-watches-btn">Refresh</button>
+              </div>
+              <div class="table-wrap">
+                <table class="table">
+                  <thead>
+                    <tr>
+                      <th>Target</th>
+                      <th>Interval</th>
+                      <th>Status</th>
+                      <th>Last Changes</th>
+                      <th>Last Run (UTC)</th>
+                      <th>Next Run (UTC)</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="watches-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+
+          <!-- VIEW 3: NEW SCAN -->
+          <section class="view" id="view-scan">
+            <div class="two-col">
+              <form class="card" id="scan-form">
+                <div class="card-head">
+                  <span>Run On-Demand Snapshot</span>
+                  <span class="pill pill-green">Authorized Only</span>
+                </div>
+                <div class="form-body">
+                  <label class="field">
+                    <span>Target Domain or URL</span>
+                    <input type="text" id="scan-target" placeholder="example.com or http://127.0.0.1:9000" required />
+                  </label>
+                  <label class="field">
+                    <span>Snapshot Label (Optional)</span>
+                    <input type="text" id="scan-label" placeholder="Baseline, Pre-deploy, Week 2" />
+                  </label>
+
+                  <div class="checkbox-stack">
+                    <label class="check-item">
+                      <input type="checkbox" id="opt-crtsh" checked />
+                      <span>
+                        <strong>Passive CT subdomains</strong>
+                        <small>Uses crt.sh without probing unverified hosts</small>
+                      </span>
+                    </label>
+                    <label class="check-item">
+                      <input type="checkbox" id="opt-probe" checked />
+                      <span>
+                        <strong>Live subdomain probing</strong>
+                        <small>Checks HTTP status code &amp; title (max 10 hosts)</small>
+                      </span>
+                    </label>
+                    <label class="check-item">
+                      <input type="checkbox" id="opt-js" checked />
+                      <span>
+                        <strong>JS route &amp; secret-pattern scan</strong>
+                        <small>Inspects up to 6 in-scope scripts; redacts matches</small>
+                      </span>
+                    </label>
+                    <label class="check-item check-auth">
+                      <input type="checkbox" id="opt-auth" required />
+                      <span>
+                        <strong>Authorization confirmed</strong>
+                        <small>I own or have explicit permission to assess this target</small>
+                      </span>
+                    </label>
+                  </div>
+
+                  <button class="btn btn-primary full" type="submit" id="scan-submit-btn">Run Snapshot Scan</button>
+                  <div class="scan-result" id="scan-output" hidden></div>
+                </div>
+              </form>
+
+              <div class="card">
+                <div class="card-head"><span>What Gets Captured</span></div>
+                <div class="info-body">
+                  <ul class="clean-list">
+                    <li><strong>DNS records:</strong> IPv4/IPv6 resolution via system resolver.</li>
+                    <li><strong>Subdomains:</strong> Passive CT lookup plus optional HTTP status &amp; title probe.</li>
+                    <li><strong>HTTP fingerprint:</strong> Status code, redirect target, title, server, body SHA-256 hash.</li>
+                    <li><strong>Security headers:</strong> CSP, HSTS, X-Frame-Options, XCTO, Referrer &amp; Permissions policy.</li>
+                    <li><strong>Endpoints &amp; JS routes:</strong> HTML links, <code>robots.txt</code>, <code>sitemap.xml</code>, and API paths.</li>
+                    <li><strong>Redacted alerts:</strong> Masks secret-shaped patterns before storing locally.</li>
+                  </ul>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- VIEW 4: SNAPSHOTS HISTORY -->
+          <section class="view" id="view-history">
+            <div class="card">
+              <div class="card-head">
+                <span>Saved Snapshots</span>
+                <button class="btn btn-secondary btn-sm" type="button" id="refresh-history-btn">Refresh</button>
+              </div>
+              <div class="table-wrap">
+                <table class="table">
+                  <thead>
+                    <tr>
+                      <th>ID</th>
+                      <th>Target</th>
+                      <th>Label</th>
+                      <th>Mode</th>
+                      <th>Timestamp (UTC)</th>
+                      <th>HTTP</th>
+                      <th>Subs (Live)</th>
+                      <th>Routes</th>
+                      <th>Alerts</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="history-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="card" id="inspector-panel" hidden>
+              <div class="card-head">
+                <span id="inspector-title">Snapshot JSON</span>
+                <button class="btn btn-secondary btn-sm" type="button" id="close-inspector-btn">Close</button>
+              </div>
+              <pre id="inspector-json" class="json-view"></pre>
+            </div>
+          </section>
+
+          <!-- VIEW 5: HOW IT WORKS -->
+          <section class="view" id="view-how">
+            <div class="card">
+              <div class="card-head"><span>How ReconDiff Works</span></div>
+              <div class="how-body">
+                <p class="lead">
+                  ReconDiff runs <strong>locally on your machine</strong> using only Python 3's
+                  standard library, SQLite, and this web UI. You do not need to deploy or host a
+                  website to use it.
+                </p>
+
+                <div class="steps-grid">
+                  <div class="step-card">
+                    <span class="step-index">1</span>
+                    <h3>Local Web Interface</h3>
+                    <p>Served from <code>127.0.0.1:8080</code> so only your browser can access it.</p>
+                  </div>
+                  <div class="step-card">
+                    <span class="step-index">2</span>
+                    <h3>Scheduler &amp; API</h3>
+                    <p><code>app.py</code> handles scans, diffs, exports, and a background thread checking due monitors every 30s.</p>
+                  </div>
+                  <div class="step-card">
+                    <span class="step-index">3</span>
+                    <h3>Recon Engine</h3>
+                    <p><code>scanner.py</code> runs DNS, passive <code>crt.sh</code>, optional live subdomain probing, header snapshots, and JS mining.</p>
+                  </div>
+                  <div class="step-card">
+                    <span class="step-index">4</span>
+                    <h3>Diff &amp; Alerts</h3>
+                    <p><code>db.py</code> stores snapshots in SQLite, computes changes, logs unread alerts, and exports Markdown/JSON.</p>
+                  </div>
+                </div>
+
+                <div class="faq-grid">
+                  <div class="faq-item">
+                    <h4>Do I need to host a site?</h4>
+                    <p>No. Just run <code>python3 app.py</code> locally. Hosting on a small VPS is only useful if you want monitors running 24/7 while your laptop is closed.</p>
+                  </div>
+                  <div class="faq-item">
+                    <h4>How are secrets handled?</h4>
+                    <p>Any token-shaped match is masked immediately (for example, <code>AKIA******EF</code>) before it touches SQLite, alerts, or exported reports.</p>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+        </main>
+      </div>
+    </div>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    <script src="app.js"></script>
+  </body>
+</html>
