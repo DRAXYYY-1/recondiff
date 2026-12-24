@@ -1,0 +1,16 @@
+# Local scan database & runtime files (never commit!)
+data/
+*.db
+*.sqlite
+*.sqlite3
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+
+# OS / editor noise
+.DS_Store
+.vscode/
+.idea/
