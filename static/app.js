@@ -119,7 +119,7 @@
     const data = await api(`/api/snapshots?target=${encodeURIComponent(target)}`);
     const list = data.snapshots || [];
 
-    const fmt = (s) => `#${s.id} · ${s.label || "Snapshot"} (${formatTs(s.created_at)})`;
+    const fmt = (s) => `#${s.id} · ${s.label || "Snapshot"} (${formatTs(s.created_at)})${s.scan_health?.complete === false ? " — Incomplete" : ""}`;
     $("#diff-old-select").innerHTML = list.map((s) => `<option value="${s.id}">${esc(fmt(s))}</option>`).join("");
     $("#diff-new-select").innerHTML = list.map((s) => `<option value="${s.id}">${esc(fmt(s))}</option>`).join("");
 
@@ -133,7 +133,7 @@
       $("#diff-old-select").value = String(list[0].id);
       $("#diff-new-select").value = String(list[0].id);
     }
-    if (autoDiff && list.length) await runDiff();
+    if (autoDiff && list.length) await runDiff().catch((e) => toast(e.message));
   }
 
   $("#diff-target-select").addEventListener("change", (e) => loadSnapshotsForTarget(e.target.value, true));
@@ -143,6 +143,8 @@
     const newId = $("#diff-new-select").value;
     if (!oldId || !newId) return;
 
+    $("#diff-results").hidden = true;
+    $("#diff-empty").hidden = false;
     const { diff } = await api(`/api/diff?old=${oldId}&new=${newId}`);
     $("#diff-empty").hidden = true;
     $("#diff-results").hidden = false;
@@ -166,9 +168,10 @@
       .join("");
 
     const pPanel = $("#priority-panel");
-    if (diff.priority_notes && diff.priority_notes.length) {
+    const reviewNotes = [...(diff.comparison_warnings || []), ...(diff.priority_notes || [])];
+    if (reviewNotes.length) {
       pPanel.hidden = false;
-      $("#priority-list").innerHTML = diff.priority_notes.map((n) => `<li>${esc(n)}</li>`).join("");
+      $("#priority-list").innerHTML = reviewNotes.map((n) => `<li>${esc(n)}</li>`).join("");
     } else {
       pPanel.hidden = true;
     }
@@ -265,6 +268,7 @@
     if (status === "changed") return `<span class="pill pill-amber">Changed</span>`;
     if (status === "no-change") return `<span class="pill pill-green">No Change</span>`;
     if (status === "baseline") return `<span class="pill pill-blue">Baseline</span>`;
+    if (status === "incomplete") return `<span class="pill pill-amber">Incomplete</span>`;
     if (status === "error") return `<span class="pill pill-red">Error</span>`;
     return `<span class="pill pill-gray">${esc(status || "Pending")}</span>`;
   }
@@ -344,7 +348,7 @@
     btn.disabled = true;
     btn.textContent = "Creating & running baseline...";
     try {
-      await api("/api/watches", {
+      const created = await api("/api/watches", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -360,9 +364,11 @@
       });
       $("#watch-form").reset();
       $("#watch-crtsh").checked = true;
-      $("#watch-probe").checked = true;
+      $("#watch-probe").checked = false;
       $("#watch-js").checked = true;
-      toast("Monitor created and baseline scan completed.");
+      toast(created.run_result?.ok === false
+        ? `Monitor saved: ${created.run_result.error || "baseline incomplete"}`
+        : "Monitor created and baseline scan completed.");
       await loadMonitorsAndAlerts();
       await loadTargetsAndSelect();
     } catch (err) {
@@ -380,7 +386,9 @@
       runBtn.textContent = "Running...";
       try {
         const res = await api(`/api/watches/${runBtn.dataset.runWatch}/run`, { method: "POST" });
-        toast(`Check complete (${res.result.status}, ${res.result.total_changes} changes).`);
+        toast(res.result.ok
+          ? `Check complete (${res.result.status}, ${res.result.total_changes} changes).`
+          : res.result.error || "Monitor scan incomplete.");
         await loadMonitorsAndAlerts();
         await loadTargetsAndSelect();
       } catch (err) {
@@ -437,6 +445,9 @@
         `JS Routes     : ${res.summary.js_routes}`,
         `Secret Alerts : ${res.summary.secret_alerts}`,
       ];
+      if (res.scan_health?.complete === false) {
+        lines.push("", "Incomplete evidence — not eligible for change comparison.", ...res.scan_health.errors.map((e) => `• ${e}`));
+      }
       if (res.notes?.length) lines.push("", "Notes:", ...res.notes.map((n) => `• ${n}`));
       out.textContent = lines.join("\n");
       out.hidden = false;
