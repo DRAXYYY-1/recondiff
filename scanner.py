@@ -15,7 +15,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
-USER_AGENT = "ReconDiff/1.1 (Authorized Security Assessment; local tool)"
+USER_AGENT = "ReconDiff/1.2 (Authorized Security Assessment; local tool)"
 MAX_BODY_BYTES = 512 * 1024  # 512 KB cap per response
 MAX_JS_FILES = 6             # Polite cap for script fetches
 MAX_SUB_PROBES = 10          # Polite cap for subdomain HTTP probing
@@ -71,8 +71,14 @@ def normalize_target(raw: str) -> tuple[str, str]:
     if not text:
         raise ValueError("Target cannot be empty.")
 
+    if any(ord(ch) <= 32 or ord(ch) == 127 for ch in text):
+        raise ValueError("Target contains whitespace or control characters.")
     if "://" not in text:
-        text = "https://" + text
+        try:
+            ip = ipaddress.ip_address(text)
+            text = f"https://[{ip}]" if ip.version == 6 else f"https://{ip}"
+        except ValueError:
+            text = "https://" + text
 
     parsed = urllib.parse.urlparse(text)
     if parsed.scheme not in ("http", "https"):
@@ -80,12 +86,26 @@ def normalize_target(raw: str) -> tuple[str, str]:
     if not parsed.hostname:
         raise ValueError("Could not parse a valid hostname from target.")
 
-    host = parsed.hostname.lower().strip(".")
-    if not re.fullmatch(r"[a-z0-9.\-:]+", host):
-        raise ValueError("Hostname contains invalid characters.")
-
-    port_part = f":{parsed.port}" if parsed.port else ""
-    base_url = f"{parsed.scheme}://{host}{port_part}"
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Target must not contain credentials.")
+    host = parsed.hostname.lower().rstrip(".")
+    try:
+        address = ipaddress.ip_address(host)
+        if "%" in host:
+            raise ValueError("Scoped IPv6 addresses are not supported.")
+        host = str(address)
+        authority = f"[{host}]" if address.version == 6 else host
+    except ValueError:
+        labels = host.split(".")
+        if len(host) > 253 or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels):
+            raise ValueError("Invalid target hostname or IP address.")
+        authority = host
+    port = parsed.port
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError("Invalid target port.")
+    default = 443 if parsed.scheme == "https" else 80
+    port_part = f":{port}" if port is not None and port != default else ""
+    base_url = f"{parsed.scheme}://{authority}{port_part}"
     return host, base_url
 
 
@@ -95,7 +115,8 @@ def validate_webhook_url(raw: str) -> str:
     if not text:
         return ""
     parsed = urllib.parse.urlparse(text)
-    if parsed.scheme != "https" or not parsed.hostname:
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+            or parsed.password is not None or parsed.fragment):
         raise ValueError("Webhook URL must use https:// (or leave it empty).")
     return text
 
@@ -154,6 +175,18 @@ def _extract_title(body: str) -> str:
     return html.unescape(re.sub(r"\s+", " ", m.group(1)).strip())[:120]
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never automatically contact the destination of a redirect."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _opener():
+    return urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=ssl.create_default_context()), _NoRedirect()
+    )
+
+
 def _fetch_url(
     url: str, *, timeout: int = REQUEST_TIMEOUT
 ) -> tuple[int | None, str, dict[str, str], str, str | None]:
@@ -165,28 +198,32 @@ def _fetch_url(
         },
         method="GET",
     )
-    ctx = ssl.create_default_context()
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        with _opener().open(req, timeout=timeout) as resp:
             status = getattr(resp, "status", None)
             final_url = resp.geturl()
             headers = {k.lower(): v for k, v in resp.headers.items()}
-            raw = resp.read(MAX_BODY_BYTES)
-            text = raw.decode("utf-8", errors="replace")
-            return status, final_url, headers, text, None
+            raw = resp.read(MAX_BODY_BYTES + 1)
+            truncated = len(raw) > MAX_BODY_BYTES
+            text = raw[:MAX_BODY_BYTES].decode("utf-8", errors="replace")
+            return status, final_url, headers, text, "Response exceeded body cap." if truncated else None
     except urllib.error.HTTPError as err:
         headers = {k.lower(): v for k, v in err.headers.items()} if err.headers else {}
+        if 300 <= err.code < 400:
+            err.close()
+            return err.code, url, headers, "", "Redirect not followed; validate destination scope."
         try:
             body = err.read(MAX_BODY_BYTES).decode("utf-8", errors="replace")
         except Exception:
             body = ""
+        err.close()
         return err.code, url, headers, body, None
     except Exception as exc:
         return None, url, {}, "", str(exc)
 
 
 def fetch_crtsh_subdomains(host: str) -> tuple[list[str], str | None]:
-    if _is_ip_literal(host) or host == "localhost" or host.endswith(".local"):
+    if _is_ip_literal(host) or "." not in host or host.endswith((".local", ".test", ".internal", ".localhost")):
         return [], "Skipped passive CT lookup for local/IP target."
 
     encoded = urllib.parse.quote(f"%.{host}")
@@ -199,6 +236,8 @@ def fetch_crtsh_subdomains(host: str) -> tuple[list[str], str | None]:
         rows = json.loads(body)
     except json.JSONDecodeError:
         return [], "crt.sh returned non-JSON response."
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        return [], "crt.sh returned unexpected JSON."
 
     found: set[str] = set()
     for row in rows:
@@ -206,7 +245,12 @@ def fetch_crtsh_subdomains(host: str) -> tuple[list[str], str | None]:
         for line in name_val.splitlines():
             sub = line.strip().lower().lstrip("*.")
             if sub and is_in_scope(sub, host) and sub != host:
-                found.add(sub)
+                try:
+                    normalized, _ = normalize_target(sub)
+                    if normalized == sub:
+                        found.add(sub)
+                except ValueError:
+                    continue
     return sorted(found), None
 
 
@@ -214,18 +258,19 @@ def probe_subdomain_list(
     subdomains: list[str], *, limit: int = MAX_SUB_PROBES
 ) -> dict[str, dict[str, Any]]:
     """Politely probe HTTP status & title for up to `limit` in-scope subdomains."""
-    targets = subdomains[:limit]
+    targets = subdomains[:max(0, min(limit, MAX_SUB_PROBES))]
     if not targets:
         return {}
 
     def _one(sub: str) -> tuple[str, dict[str, Any]]:
-        status, final_url, _, body, _ = _fetch_url(f"https://{sub}/", timeout=5)
+        status, final_url, _, body, error = _fetch_url(f"https://{sub}/", timeout=5)
         if status is None:
-            status, final_url, _, body, _ = _fetch_url(f"http://{sub}/", timeout=5)
+            status, final_url, _, body, error = _fetch_url(f"http://{sub}/", timeout=5)
         return sub, {
             "status_code": status,
             "final_url": final_url if status is not None else "",
             "title": _extract_title(body) if body else "",
+            "error": error,
         }
 
     results: dict[str, dict[str, Any]] = {}
@@ -253,7 +298,7 @@ def send_webhook_alert(webhook_url: str, target: str, total_changes: int, notes:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=8):
+        with _opener().open(req, timeout=8):
             return None
     except Exception as exc:
         return str(exc)
@@ -267,9 +312,18 @@ def _normalize_path(href: str, base_url: str, root_host: str) -> str | None:
     parsed = urllib.parse.urlparse(full)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         return None
-    if not is_in_scope(parsed.hostname, root_host):
+    # The path will be requested on the original origin, not another host or port.
+    try:
+        candidate_host, candidate_origin = normalize_target(full)
+        _, base_origin = normalize_target(base_url)
+    except ValueError:
         return None
-    return parsed.path or "/"
+    if candidate_host != root_host or candidate_origin != base_origin:
+        return None
+    path = parsed.path or "/"
+    if path.startswith("//"):
+        return None
+    return path
 
 
 def run_scan(
@@ -277,14 +331,16 @@ def run_scan(
     *,
     use_crtsh: bool = True,
     fetch_js: bool = True,
-    probe_subs: bool = True,
+    probe_subs: bool = False,
 ) -> dict[str, Any]:
     host, base_url = normalize_target(raw_target)
     notes: list[str] = []
+    scan_errors: list[str] = []
 
     dns_info = resolve_dns(host)
     if dns_info["error"]:
         notes.append(f"DNS lookup note: {dns_info['error']}")
+        scan_errors.append("DNS lookup incomplete")
 
     subdomains: list[str] = []
     subdomain_probes: dict[str, dict[str, Any]] = {}
@@ -293,22 +349,21 @@ def run_scan(
         subdomains = subs
         if ct_err:
             notes.append(f"CT lookup: {ct_err}")
+            if not ct_err.startswith("Skipped passive CT lookup"):
+                scan_errors.append("Certificate Transparency lookup incomplete")
         elif probe_subs and subdomains:
             subdomain_probes = probe_subdomain_list(subdomains)
+            if any(p.get("error") or p.get("status_code") is None or p.get("status_code") in (429, 503)
+                   for p in subdomain_probes.values()):
+                scan_errors.append("One or more subdomain probes incomplete")
             if len(subdomains) > MAX_SUB_PROBES:
                 notes.append(
                     f"Probed first {MAX_SUB_PROBES} of {len(subdomains)} subdomains (polite cap)."
                 )
 
     status, final_url, headers, body, err = _fetch_url(base_url + "/")
-    if err and base_url.startswith("https://") and not _is_ip_literal(host):
-        alt_base = base_url.replace("https://", "http://", 1)
-        st2, fu2, hd2, bd2, _ = _fetch_url(alt_base + "/")
-        if st2 is not None:
-            base_url = alt_base
-            status, final_url, headers, body, err = st2, fu2, hd2, bd2, None
-            notes.append("HTTPS unavailable; fell back to HTTP probe.")
-
+    if err or status is None or not 200 <= status < 300:
+        scan_errors.append("Primary HTTP response incomplete or non-successful")
     if err:
         notes.append(f"HTTP probe error: {err}")
     elif status in (403, 429, 503):
@@ -346,10 +401,12 @@ def run_scan(
                 if path.lower().endswith(".js"):
                     js_files.add(path)
         for m in ROUTE_PATTERN.finditer(body):
-            js_routes.add(m.group(1))
+            js_routes.add(m.group(1).split("?", 1)[0])
         secret_alerts.extend(scan_for_secrets(body, "/"))
 
-    r_status, _, _, r_body, _ = _fetch_url(base_url + "/robots.txt")
+    r_status, _, _, r_body, r_err = _fetch_url(base_url + "/robots.txt")
+    if r_err or r_status not in (200, 404, 410):
+        scan_errors.append("robots.txt probe incomplete")
     if r_status == 200 and r_body:
         endpoints.add("/robots.txt")
         for line in r_body.splitlines():
@@ -359,7 +416,9 @@ def run_scan(
                 if len(parts) == 2 and parts[1].strip().startswith("/"):
                     endpoints.add(parts[1].strip().split()[0])
 
-    s_status, _, _, s_body, _ = _fetch_url(base_url + "/sitemap.xml")
+    s_status, _, _, s_body, s_err = _fetch_url(base_url + "/sitemap.xml")
+    if s_err or s_status not in (200, 404, 410):
+        scan_errors.append("sitemap.xml probe incomplete")
     if s_status == 200 and s_body:
         endpoints.add("/sitemap.xml")
         for loc in LOC_PATTERN.findall(s_body)[:100]:
@@ -369,10 +428,12 @@ def run_scan(
 
     if fetch_js and js_files:
         for js_path in sorted(js_files)[:MAX_JS_FILES]:
-            j_status, _, _, j_body, _ = _fetch_url(urllib.parse.urljoin(base_url, js_path))
+            j_status, _, _, j_body, j_err = _fetch_url(base_url + js_path)
+            if j_err or j_status != 200:
+                scan_errors.append("JavaScript inspection incomplete")
             if j_status == 200 and j_body:
                 for m in ROUTE_PATTERN.finditer(j_body):
-                    js_routes.add(m.group(1))
+                    js_routes.add(m.group(1).split("?", 1)[0])
                 secret_alerts.extend(scan_for_secrets(j_body, js_path))
         if len(js_files) > MAX_JS_FILES:
             notes.append(
@@ -381,6 +442,9 @@ def run_scan(
 
     return {
         "target": host,
+        "scan_origin": base_url,
+        "scan_profile": {"use_crtsh": use_crtsh, "fetch_js": fetch_js, "probe_subs": probe_subs},
+        "scan_health": {"complete": not scan_errors, "errors": sorted(set(scan_errors))},
         "dns": dns_info,
         "subdomains": subdomains,
         "subdomain_probes": subdomain_probes,

@@ -169,6 +169,7 @@ def list_snapshots(
                 "label": r["label"],
                 "created_at": r["created_at"],
                 "mode": r["mode"],
+                "scan_health": data.get("scan_health"),
                 "summary": {
                     "subdomains": len(data.get("subdomains", [])),
                     "probed_live": len(
@@ -224,6 +225,30 @@ def get_latest_snapshot_for_target(
     return get_snapshot(int(row["id"]), db_path=db_path)
 
 
+
+def get_latest_comparable_snapshot(
+    target: str, current: dict[str, Any], db_path: Path | str = DEFAULT_DB_PATH
+) -> dict[str, Any] | None:
+    """A monitor baseline must be complete, same origin, and same scan profile."""
+    init_db(db_path)
+    if not current.get("scan_health", {}).get("complete"):
+        return None
+    with get_conn(db_path) as conn:
+        rows = conn.execute(
+            "SELECT id, target, label, created_at, mode, data_json FROM snapshots "
+            "WHERE target = ? ORDER BY id DESC",
+            (target.lower().strip(),),
+        )
+        for row in rows:
+            data = json.loads(row["data_json"])
+            if (data.get("scan_health", {}).get("complete") is True
+                    and data.get("scan_origin") == current.get("scan_origin")
+                    and data.get("scan_profile") == current.get("scan_profile")):
+                return {"id": row["id"], "target": row["target"], "label": row["label"],
+                        "created_at": row["created_at"], "mode": row["mode"], "data": data}
+    return None
+
+
 def delete_snapshot(snapshot_id: int, db_path: Path | str = DEFAULT_DB_PATH) -> bool:
     init_db(db_path)
     with get_conn(db_path) as conn:
@@ -241,7 +266,7 @@ def create_watch(
     interval_minutes: int = 60,
     use_crtsh: bool = True,
     fetch_js: bool = True,
-    probe_subs: bool = True,
+    probe_subs: bool = False,
     webhook_url: str = "",
     db_path: Path | str = DEFAULT_DB_PATH,
 ) -> int:
@@ -461,6 +486,17 @@ def compute_diff(
     """Compare two full snapshot records and return structured attack-surface deltas."""
     o = old_snap["data"]
     n = new_snap["data"]
+    if old_snap["target"] != new_snap["target"]:
+        raise ValueError("Cannot compare snapshots for different targets.")
+    if o.get("scan_origin") != n.get("scan_origin"):
+        raise ValueError("Cannot compare different origins or legacy and new snapshots.")
+    if o.get("scan_profile") != n.get("scan_profile"):
+        raise ValueError("Cannot compare snapshots collected with different scan profiles.")
+    if any(x.get("scan_health", {}).get("complete") is False for x in (o, n)):
+        raise ValueError("Cannot compare incomplete snapshots. Inspect the individual evidence instead.")
+    comparison_warnings = []
+    if any("scan_health" not in x for x in (o, n)):
+        comparison_warnings.append("Legacy snapshots have no completeness metadata; review this comparison manually.")
 
     subdomains = _set_diff(o.get("subdomains", []), n.get("subdomains", []))
     ips = _set_diff(o.get("dns", {}).get("ips", []), n.get("dns", {}).get("ips", []))
@@ -557,6 +593,7 @@ def compute_diff(
             "created_at": new_snap["created_at"],
         },
         "total_changes": total_changes,
+        "comparison_warnings": comparison_warnings,
         "priority_notes": priority_notes,
         "subdomains": subdomains,
         "subdomain_probe_changes": probe_changes,
@@ -582,6 +619,10 @@ def diff_to_markdown(diff: dict[str, Any]) -> str:
         "",
     ]
 
+    if diff.get("comparison_warnings"):
+        lines.append("## Comparison Warnings")
+        lines.extend(f"- {warning}" for warning in diff["comparison_warnings"])
+        lines.append("")
     if diff["priority_notes"]:
         lines.append("## Priority Review Notes")
         for note in diff["priority_notes"]:
