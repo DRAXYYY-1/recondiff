@@ -45,18 +45,25 @@ def execute_watch(watch: dict[str, Any]) -> dict[str, Any]:
     with _watch_lock:
         watch_id = int(watch["id"])
         target = str(watch["target"])
-        prev_snap = db.get_latest_snapshot_for_target(target)
         try:
+            if not target.startswith(("http://", "https://")):
+                raise ValueError("Legacy watch has no saved origin; recreate with its authorized URL.")
             result = scanner.run_scan(
                 target,
                 use_crtsh=bool(watch["use_crtsh"]),
                 fetch_js=bool(watch["fetch_js"]),
                 probe_subs=bool(watch["probe_subs"]),
             )
+            prev_snap = db.get_latest_comparable_snapshot(target, result)
             mode = "watch"
             label = f"Auto-watch #{watch_id}"
             new_id = db.save_snapshot(target, result, label=label, mode=mode)
             new_snap = db.get_snapshot(new_id)
+            if result.get("scan_health", {}).get("complete") is not True:
+                error = "; ".join(result.get("scan_health", {}).get("errors", [])) or "Incomplete scan"
+                db.update_watch_state(watch_id, status="incomplete", changes=0, error=error)
+                return {"ok": False, "snapshot_id": new_id, "status": "incomplete",
+                        "total_changes": 0, "error": error}
 
             total_changes = 0
             notes: list[str] = []
@@ -110,7 +117,22 @@ def _scheduler_loop(stop_event: threading.Event) -> None:
 
 
 class ReconDiffHandler(BaseHTTPRequestHandler):
-    server_version = "ReconDiff/1.1"
+    server_version = "ReconDiff/1.2"
+
+    def _local_request(self) -> bool:
+        """Require the local origin; prevent cross-site requests to the dashboard."""
+        port = self.server.server_address[1]
+        allowed = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        if port == 80:
+            allowed.update({"127.0.0.1", "localhost"})
+        host = self.headers.get("Host", "").lower()
+        origin = self.headers.get("Origin")
+        if (host not in allowed or
+                (origin is not None and origin != "http://" + host) or
+                self.headers.get("Sec-Fetch-Site") == "cross-site"):
+            self._send_json({"error": "Only same-origin local requests are allowed."}, status=403)
+            return False
+        return True
 
     def log_message(self, format: str, *args: Any) -> None:
         print(f"[ReconDiff] {self.address_string()} - {format % args}")
@@ -150,6 +172,8 @@ class ReconDiffHandler(BaseHTTPRequestHandler):
             raise ValueError("Request body size out of allowed bounds.")
         if length == 0:
             return {}
+        if self.headers.get_content_type() != "application/json":
+            raise ValueError("Request body must use application/json.")
         raw = self.rfile.read(length)
         data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict):
@@ -172,12 +196,14 @@ class ReconDiffHandler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self) -> None:
+        if not self._local_request():
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
 
         if path == "/api/health":
-            return self._send_json({"ok": True, "tool": "ReconDiff", "version": "1.1"})
+            return self._send_json({"ok": True, "tool": "ReconDiff", "version": "1.2"})
 
         if path == "/api/targets":
             return self._send_json({"targets": db.list_targets()})
@@ -215,7 +241,11 @@ class ReconDiffHandler(BaseHTTPRequestHandler):
             new_snap = db.get_snapshot(int(new_raw))
             if not old_snap or not new_snap:
                 return self._send_json({"error": "One or both snapshots not found."}, status=404)
-            return self._send_json({"diff": db.compute_diff(old_snap, new_snap)})
+            try:
+                diff = db.compute_diff(old_snap, new_snap)
+            except ValueError as exc:
+                return self._send_json({"error": str(exc)}, status=400)
+            return self._send_json({"diff": diff})
 
         if path == "/api/export":
             old_raw = qs.get("old", [""])[0]
@@ -230,7 +260,10 @@ class ReconDiffHandler(BaseHTTPRequestHandler):
             new_snap = db.get_snapshot(int(new_raw))
             if not old_snap or not new_snap:
                 return self._send_json({"error": "Snapshot not found."}, status=404)
-            diff = db.compute_diff(old_snap, new_snap)
+            try:
+                diff = db.compute_diff(old_snap, new_snap)
+            except ValueError as exc:
+                return self._send_json({"error": str(exc)}, status=400)
             safe_name = "".join(
                 ch if ch.isalnum() or ch in ".-_" else "_" for ch in diff["target"]
             )
@@ -249,6 +282,8 @@ class ReconDiffHandler(BaseHTTPRequestHandler):
         return self._serve_static(path)
 
     def do_POST(self) -> None:
+        if not self._local_request():
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
@@ -270,21 +305,21 @@ class ReconDiffHandler(BaseHTTPRequestHandler):
             try:
                 body = self._read_json()
                 target = str(body.get("target", "")).strip()
-                authorized = bool(body.get("authorized", False))
+                authorized = body.get("authorized") is True
                 if not authorized:
                     raise ValueError("Please confirm you have authorization to monitor this target.")
-                host, _ = scanner.normalize_target(target)
+                host, origin = scanner.normalize_target(target)
                 webhook_url = scanner.validate_webhook_url(str(body.get("webhook_url", "")))
                 interval = int(body.get("interval_minutes", 60))
                 use_crtsh = bool(body.get("use_crtsh", True))
                 fetch_js = bool(body.get("fetch_js", True))
-                probe_subs = bool(body.get("probe_subs", True))
+                probe_subs = body.get("probe_subs") is True
                 run_now = bool(body.get("run_now", True))
             except (ValueError, TypeError) as exc:
                 return self._send_json({"error": str(exc)}, status=400)
 
             wid = db.create_watch(
-                host,
+                origin,
                 interval_minutes=interval,
                 use_crtsh=use_crtsh,
                 fetch_js=fetch_js,
@@ -322,13 +357,13 @@ class ReconDiffHandler(BaseHTTPRequestHandler):
                 body = self._read_json()
                 target = str(body.get("target", "")).strip()
                 label = str(body.get("label", "")).strip()[:80]
-                authorized = bool(body.get("authorized", False))
+                authorized = body.get("authorized") is True
                 use_crtsh = bool(body.get("use_crtsh", True))
                 fetch_js = bool(body.get("fetch_js", True))
-                probe_subs = bool(body.get("probe_subs", True))
+                probe_subs = body.get("probe_subs") is True
                 if not authorized:
                     raise ValueError("Please confirm you are authorized to scan this target.")
-                host, _ = scanner.normalize_target(target)
+                host, origin = scanner.normalize_target(target)
                 result = scanner.run_scan(
                     target,
                     use_crtsh=use_crtsh,
@@ -346,12 +381,12 @@ class ReconDiffHandler(BaseHTTPRequestHandler):
                     "js" if fetch_js else "no-js",
                 ]
             )
-            snap_id = db.save_snapshot(host, result, label=label, mode=mode)
+            snap_id = db.save_snapshot(origin, result, label=label, mode=mode)
             return self._send_json(
                 {
                     "ok": True,
                     "snapshot_id": snap_id,
-                    "target": host,
+                    "target": origin,
                     "summary": {
                         "subdomains": len(result["subdomains"]),
                         "probed_live": len(
@@ -367,6 +402,7 @@ class ReconDiffHandler(BaseHTTPRequestHandler):
                         "status_code": result["http"]["status_code"],
                     },
                     "notes": result["notes"],
+                    "scan_health": result["scan_health"],
                 },
                 status=HTTPStatus.CREATED,
             )
@@ -374,6 +410,8 @@ class ReconDiffHandler(BaseHTTPRequestHandler):
         return self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
 
     def do_DELETE(self) -> None:
+        if not self._local_request():
+            return
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path.startswith("/api/snapshots/"):
             raw_id = parsed.path.split("/")[-1]
@@ -396,7 +434,8 @@ class ReconDiffHandler(BaseHTTPRequestHandler):
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="ReconDiff local dashboard")
-    parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    parser.add_argument("--host", choices=["127.0.0.1"], default="127.0.0.1",
+                        help="The local dashboard must bind to IPv4 loopback.")
     parser.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
     args = parser.parse_args()
 
